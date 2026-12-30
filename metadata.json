@@ -1,0 +1,6 @@
+{
+  "name": "Kinetic Reel Agent Studio",
+  "description": "A multi-agent kinetic typography reel studio that generates Hinglish/Hindi/English scripts and voiceovers with Gemini, then edits, syncs, animates, and exports 9:16 videos locally at 1.3x speed with zero external video-editing API keys.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
