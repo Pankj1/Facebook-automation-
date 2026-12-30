@@ -30,6 +30,8 @@ import type {
   VisualEffect,
   VoiceName,
 } from './types';
+import { safeFetchJson } from './utils/safeFetch';
+import type { RunJobStatus } from '../server/automationTypes';
 import {
   CINEMATIC_BG_OPTIONS,
   DURATION_OPTIONS,
@@ -422,7 +424,11 @@ export default function App() {
   const synthesizeVoice = useCallback(
     async (spokenText: string, voice: VoiceName, lang: ScriptLanguage, styleNote: string) => {
       updateAgent('voice-artist', 'working', `Synthesizing ${voice} voice...`);
-      const voiceRes = await fetch('/api/voice', {
+      const voiceRes = await safeFetchJson<{
+        audioBase64?: string;
+        voiceUsed?: string;
+        error?: string;
+      }>('/api/voice', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -432,22 +438,21 @@ export default function App() {
           language: lang,
         }),
       });
-      const voiceData = await voiceRes.json().catch(() => ({}));
-      if (!voiceRes.ok) {
-        throw new Error(voiceData.error || 'Voice generation failed.');
+      if (!voiceRes.ok || !voiceRes.data) {
+        throw new Error(voiceRes.error || 'Voice generation failed.');
       }
-      if (!voiceData.audioBase64) {
+      if (!voiceRes.data.audioBase64) {
         throw new Error('Server returned empty voice audio.');
       }
 
-      const rawBuf = base64ToArrayBuffer(voiceData.audioBase64);
+      const rawBuf = base64ToArrayBuffer(voiceRes.data.audioBase64);
       const ctx = await ensureAudioContext();
       const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
       setVoiceBuffer(decoded);
       updateAgent(
         'voice-artist',
         'done',
-        `${voiceData.voiceUsed || voice} · ${decoded.duration.toFixed(1)}s base`,
+        `${voiceRes.data.voiceUsed || voice} · ${decoded.duration.toFixed(1)}s base`,
       );
       return decoded;
     },
@@ -470,7 +475,12 @@ export default function App() {
         `Writing ${selectedNiche.label} reel script...`,
       );
 
-      const scriptRes = await fetch('/api/script', {
+      const scriptRes = await safeFetchJson<{
+        title?: string;
+        spokenText: string;
+        scenes: RawScriptScene[];
+        error?: string;
+      }>('/api/script', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -482,10 +492,10 @@ export default function App() {
           speed: settings.speed,
         }),
       });
-      const scriptData = await scriptRes.json().catch(() => ({}));
-      if (!scriptRes.ok) {
-        throw new Error(scriptData.error || 'Script generation failed.');
+      if (!scriptRes.ok || !scriptRes.data) {
+        throw new Error(scriptRes.error || 'Script generation failed.');
       }
+      const scriptData = scriptRes.data;
 
       const newScript: GeneratedScript = {
         title: scriptData.title || selectedNiche.label,
@@ -750,23 +760,80 @@ export default function App() {
     setPostNotice(null);
     setTab('automation');
     try {
-      const res = await fetch('/api/automation/run-now', { method: 'POST' });
-      const data = await res.json();
+      const startRes = await safeFetchJson<{
+        ok?: boolean;
+        accepted?: boolean;
+        jobId?: string;
+        message?: string;
+        job?: RunJobStatus;
+        error?: string;
+      }>('/api/automation/run-now', { method: 'POST' }, 30_000);
+
       setAutomationRefreshKey((k) => k + 1);
-      if (!res.ok) {
+      if (!startRes.ok || !startRes.data) {
         setPostNotice({
           type: 'error',
-          text: data.result?.error || data.error || 'Post failed. Check Activity Log.',
+          text: startRes.error || 'Could not start Post Now job.',
         });
-      } else {
-        setPostNotice({
-          type: 'success',
-          text:
-            data.result?.reelsCount > 1 && data.state?.config?.uniquePerPage
-              ? `Posted ${data.result.reelsCount} unique, Facebook-safe reels (one per page).`
-              : `Reel live on ${data.result?.reelsCount} connected page(s): "${data.result?.title}"`,
-        });
+        return;
       }
+
+      // Poll live job status until Facebook returns actual per-page publishing results
+      let attempts = 0;
+      const maxAttempts = 300; // up to ~10 minutes safely for multi-page unique reels
+      while (attempts < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 2000));
+        attempts += 1;
+        const pollRes = await safeFetchJson<{
+          ok?: boolean;
+          isRunning?: boolean;
+          job?: RunJobStatus;
+        }>('/api/automation/run-status', undefined, 20_000);
+
+        if (!pollRes.ok || !pollRes.data?.job) {
+          continue;
+        }
+        const job = pollRes.data.job;
+        if (job.status === 'running' || pollRes.data.isRunning) {
+          continue;
+        }
+
+        setAutomationRefreshKey((k) => k + 1);
+        const posted = job.pageResults.filter((r) => r.status === 'posted');
+        const failed = job.pageResults.filter((r) => r.status === 'failed');
+
+        if (job.status === 'completed' && posted.length > 0) {
+          const ids = posted
+            .map((r) => `${r.pageName} (ID: ${r.reelId || 'n/a'})`)
+            .join(', ');
+          setPostNotice({
+            type: 'success',
+            text: `Facebook confirmed ${posted.length} published Reel(s): ${ids}`,
+          });
+        } else if (job.status === 'partial') {
+          const okList = posted.map((r) => `${r.pageName} (${r.reelId})`).join(', ');
+          const errList = failed.map((r) => `${r.pageName}: ${r.error}`).join(' | ');
+          setPostNotice({
+            type: 'error',
+            text: `Partial result — Posted: ${okList}. Failed: ${errList}`,
+          });
+        } else {
+          const errList =
+            failed.length > 0
+              ? failed.map((r) => `${r.pageName}: ${r.error}`).join(' | ')
+              : job.error || 'Facebook publishing failed.';
+          setPostNotice({
+            type: 'error',
+            text: `Post Now failed — ${errList}`,
+          });
+        }
+        return;
+      }
+
+      setPostNotice({
+        type: 'error',
+        text: 'Still processing in background. Check the Activity Log below for real Facebook API results.',
+      });
     } catch (err) {
       setPostNotice({
         type: 'error',

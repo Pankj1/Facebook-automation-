@@ -8,6 +8,7 @@ import type {
   AiGrowthStrategy,
   AutomationConfig,
   AutomationMode,
+  RunJobStatus,
   ScheduledSlot,
   SlotPageResult,
   TrackedReelInsight,
@@ -68,6 +69,24 @@ const audioAi = new GoogleGenAI({
 });
 
 const app = express();
+
+// CORS + OPTIONS preflight support for all API routes
+app.use('/api', (req, res, next) => {
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '*';
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+  if (req.path !== '/automation/preview-mp4') {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
 app.use(express.json({ limit: '4mb' }));
 
 // Runtime automation state
@@ -75,6 +94,18 @@ let runtimeStatus: AutomationMode = 'idle';
 let runtimeDetail = 'Gemini Growth AI watching 8:00 AM – 10:00 PM window';
 let isJobLocked = false;
 let topicCursor = 0;
+
+let lastRunJob: RunJobStatus = {
+  jobId: '',
+  status: 'idle',
+  startedAtIso: null,
+  completedAtIso: null,
+  detail: '',
+  reelsCount: 0,
+  failedCount: 0,
+  error: null,
+  pageResults: [],
+};
 
 function extractErrorMessage(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
@@ -795,12 +826,16 @@ async function runAutomatedReelJob(triggerSlot?: ScheduledSlot): Promise<{
             topicUsed: chosenTopic,
             status: 'posted',
             reelId: reelResult.videoId,
+            fbStatusMessage: reelResult.fbStatusMessage,
           });
+          lastRunJob.reelsCount = reelsCount;
+          lastRunJob.pageResults = [...pageResults];
+          lastRunJob.detail = `[${i + 1}/${enabledPages.length}] Posted to ${livePage.name} (ID ${reelResult.videoId})`;
 
           appendLog(
             state,
             'success',
-            `Unique Reel live on ${livePage.name}: "${script.title}" (${durationSec.toFixed(1)}s @ ${cfg.speed.toFixed(1)}x)`,
+            `Reel published on ${livePage.name} (FB ID: ${reelResult.videoId}): "${script.title}" (${durationSec.toFixed(1)}s @ ${cfg.speed.toFixed(1)}x)`,
             {
               pageName: livePage.name,
               reelId: reelResult.videoId,
@@ -818,6 +853,9 @@ async function runAutomatedReelJob(triggerSlot?: ScheduledSlot): Promise<{
             status: 'failed',
             error: pm,
           });
+          lastRunJob.failedCount = pageResults.filter((r) => r.status === 'failed').length;
+          lastRunJob.pageResults = [...pageResults];
+          lastRunJob.detail = `[${i + 1}/${enabledPages.length}] Failed on ${livePage.name}: ${pm.slice(0, 80)}`;
           appendLog(state, 'error', `Unique Reel failed on ${livePage.name}: ${pm}`, {
             pageName: livePage.name,
           });
@@ -915,11 +953,20 @@ async function runAutomatedReelJob(triggerSlot?: ScheduledSlot): Promise<{
             topicUsed: chosenTopic,
             status: 'posted',
             reelId: reelResult.videoId,
+            fbStatusMessage: reelResult.fbStatusMessage,
           });
-          appendLog(state, 'success', `Reel live on ${page.name}: "${script.title}"`, {
-            pageName: page.name,
-            reelId: reelResult.videoId,
-          });
+          lastRunJob.reelsCount = reelsCount;
+          lastRunJob.pageResults = [...pageResults];
+          lastRunJob.detail = `Posted to ${page.name} (ID ${reelResult.videoId})`;
+          appendLog(
+            state,
+            'success',
+            `Reel published on ${page.name} (FB ID: ${reelResult.videoId}): "${script.title}"`,
+            {
+              pageName: page.name,
+              reelId: reelResult.videoId,
+            },
+          );
         } catch (pageErr) {
           const pm = pageErr instanceof Error ? pageErr.message : String(pageErr);
           page.lastError = pm;
@@ -931,6 +978,8 @@ async function runAutomatedReelJob(triggerSlot?: ScheduledSlot): Promise<{
             status: 'failed',
             error: pm,
           });
+          lastRunJob.failedCount = pageResults.filter((r) => r.status === 'failed').length;
+          lastRunJob.pageResults = [...pageResults];
           appendLog(state, 'error', `Upload failed on ${page.name}: ${pm}`, {
             pageName: page.name,
           });
@@ -1412,14 +1461,148 @@ app.post('/api/automation/ai-strategy', async (_req, res) => {
   }
 });
 
-// Trigger 1 full autonomous Reel generation + publish to ALL enabled pages immediately
-app.post('/api/automation/run-now', async (_req, res) => {
-  const result = await runAutomatedReelJob();
+// Check live status & real Facebook API result of the latest Post Now run
+app.get('/api/automation/run-status', (_req, res) => {
   const state = loadAutomationState();
-  res.status(result.ok ? 200 : 400).json({
-    result,
+  res.json({
+    ok: true,
+    isRunning: isJobLocked,
+    job: {
+      ...lastRunJob,
+      detail: isJobLocked ? runtimeDetail : lastRunJob.detail,
+    },
     state: toPublicState(state, runtimeStatus, runtimeDetail),
   });
+});
+
+// Trigger autonomous Reel generation + publish to ALL enabled pages.
+// Immediately returns HTTP 202 JSON (avoiding proxy timeouts / empty JSON bodies)
+// while UI polls /api/automation/run-status for live progress & real Facebook API results.
+app.post('/api/automation/run-now', async (_req, res) => {
+  try {
+    const state = loadAutomationState();
+    const enabledPages = state.pages.filter((p) => p.enabled);
+
+    if (enabledPages.length === 0) {
+      res.status(400).json({
+        ok: false,
+        error: 'No connected Facebook Pages are enabled. Connect a page token first.',
+        state: toPublicState(state, runtimeStatus, runtimeDetail),
+      });
+      return;
+    }
+
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        ok: false,
+        error: 'GEMINI_API_KEY is not configured in Settings > Secrets.',
+        state: toPublicState(state, runtimeStatus, runtimeDetail),
+      });
+      return;
+    }
+
+    // Verify stored tokens can be decrypted before launching background job
+    const unreadablePages: string[] = [];
+    for (const p of enabledPages) {
+      try {
+        const tok = decryptToken(p.encryptedToken);
+        if (!tok || tok.length < 20) unreadablePages.push(p.name);
+      } catch {
+        unreadablePages.push(p.name);
+      }
+    }
+    if (unreadablePages.length === enabledPages.length) {
+      res.status(400).json({
+        ok: false,
+        error: `Stored Facebook token(s) could not be decrypted for: ${unreadablePages.join(', ')}. Reconnect via "Fetch All Pages".`,
+        state: toPublicState(state, runtimeStatus, runtimeDetail),
+      });
+      return;
+    }
+
+    if (isJobLocked) {
+      res.status(409).json({
+        ok: false,
+        alreadyRunning: true,
+        error: 'A Reel publishing job is already running. Please wait for it to finish.',
+        job: {
+          ...lastRunJob,
+          detail: runtimeDetail,
+        },
+        state: toPublicState(state, runtimeStatus, runtimeDetail),
+      });
+      return;
+    }
+
+    const jobId = `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    lastRunJob = {
+      jobId,
+      status: 'running',
+      startedAtIso: new Date().toISOString(),
+      completedAtIso: null,
+      detail: `Starting Reel publishing for ${enabledPages.length} page(s)...`,
+      reelsCount: 0,
+      failedCount: 0,
+      error: null,
+      pageResults: [],
+    };
+    runtimeStatus = 'analyzing';
+    runtimeDetail = lastRunJob.detail;
+
+    // Fire-and-forget safely; status & real Facebook API errors/videoIds are tracked in lastRunJob
+    runAutomatedReelJob()
+      .then((result) => {
+        const results = result.pageResults || [];
+        const failedCount = results.filter((r) => r.status === 'failed').length;
+        const postedCount = results.filter((r) => r.status === 'posted').length;
+        lastRunJob = {
+          ...lastRunJob,
+          jobId,
+          status:
+            postedCount > 0 && failedCount === 0
+              ? 'completed'
+              : postedCount > 0 && failedCount > 0
+                ? 'partial'
+                : 'failed',
+          completedAtIso: new Date().toISOString(),
+          detail:
+            postedCount > 0 && failedCount === 0
+              ? `Published ${postedCount} Reel(s) on Facebook`
+              : postedCount > 0
+                ? `Published ${postedCount}, failed ${failedCount} page(s)`
+                : result.error || 'Facebook publishing failed on all enabled pages.',
+          reelsCount: postedCount,
+          failedCount,
+          error: result.ok ? null : result.error || 'One or more pages failed to publish.',
+          pageResults: results,
+        };
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        lastRunJob = {
+          ...lastRunJob,
+          jobId,
+          status: 'failed',
+          completedAtIso: new Date().toISOString(),
+          detail: `Failed: ${msg.slice(0, 120)}`,
+          error: msg,
+        };
+        runtimeStatus = 'idle';
+        runtimeDetail = `Error: ${msg.slice(0, 80)}`;
+      });
+
+    res.status(202).json({
+      ok: true,
+      accepted: true,
+      jobId,
+      message: `Publishing job started for ${enabledPages.length} page(s). Checking real Facebook API results...`,
+      job: lastRunJob,
+      state: toPublicState(state, runtimeStatus, runtimeDetail),
+    });
+  } catch (err) {
+    const info = extractErrorMessage(err);
+    res.status(info.status).json({ ok: false, error: info.message });
+  }
 });
 
 // Render a real server-side FFmpeg MP4 preview using automation settings (no upload)
@@ -1570,6 +1753,43 @@ async function syncPagesFromEnvToken(): Promise<void> {
 }
 
 async function start() {
+  // Always return valid JSON for unknown /api/* routes (never fall through to HTML)
+  app.all('/api/*', (req, res) => {
+    res.status(404).json({
+      ok: false,
+      error: `API endpoint not found: ${req.method} ${req.path}`,
+    });
+  });
+
+  // Global JSON error handler for malformed JSON bodies or unexpected Express errors
+  app.use(
+    (
+      err: Error & { status?: number; type?: string },
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction,
+    ) => {
+      if (req.path.startsWith('/api')) {
+        const status =
+          err.type === 'entity.parse.failed'
+            ? 400
+            : typeof err.status === 'number' && err.status >= 400 && err.status < 600
+              ? err.status
+              : 500;
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.status(status).json({
+          ok: false,
+          error:
+            err.type === 'entity.parse.failed'
+              ? 'Invalid JSON in request body.'
+              : err.message || 'Unexpected server error.',
+        });
+        return;
+      }
+      next(err);
+    },
+  );
+
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

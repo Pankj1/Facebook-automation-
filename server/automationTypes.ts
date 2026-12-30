@@ -71,7 +71,20 @@ export interface SlotPageResult {
   topicUsed: string;
   status: 'posted' | 'failed';
   reelId?: string;
+  fbStatusMessage?: string;
   error?: string;
+}
+
+export interface RunJobStatus {
+  jobId: string;
+  status: 'idle' | 'running' | 'completed' | 'failed' | 'partial';
+  startedAtIso: string | null;
+  completedAtIso: string | null;
+  detail: string;
+  reelsCount: number;
+  failedCount: number;
+  error: string | null;
+  pageResults: SlotPageResult[];
 }
 
 export interface ScheduledSlot {

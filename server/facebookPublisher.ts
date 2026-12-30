@@ -14,6 +14,9 @@ export interface DiscoveredFacebookPage {
 
 export interface PublishResult {
   videoId: string;
+  fbSuccess: boolean;
+  fbStatusMessage: string;
+  rawFinishResponse: Record<string, unknown>;
 }
 
 function validateId(rawId: string, label = 'ID'): string {
@@ -37,12 +40,42 @@ function validateUploadUrl(rawUrl: string): string {
   return parsed.toString();
 }
 
-async function parseGraphJson(res: Response): Promise<Record<string, unknown>> {
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+async function safeReadJson(res: Response): Promise<{
+  data: Record<string, unknown>;
+  rawText: string;
+  isJson: boolean;
+}> {
+  const rawText = await res.text();
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { data: {}, rawText: '', isJson: false };
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { data: parsed as Record<string, unknown>, rawText, isJson: true };
+    }
+    return { data: { value: parsed }, rawText, isJson: true };
+  } catch {
+    return { data: {}, rawText, isJson: false };
+  }
+}
+
+async function parseGraphJson(res: Response, phase = 'Graph API'): Promise<Record<string, unknown>> {
+  const { data, rawText, isJson } = await safeReadJson(res);
   if (!res.ok || data.error) {
-    const errObj = data.error as { message?: string } | undefined;
-    const msg = errObj?.message || `Facebook Graph API returned HTTP ${res.status}.`;
+    const errObj = data.error as { message?: string; code?: number; error_subcode?: number } | undefined;
+    const codePart = errObj?.code ? ` (#${errObj.code}${errObj.error_subcode ? `/${errObj.error_subcode}` : ''})` : '';
+    const snippet = !isJson && rawText ? `: ${rawText.replace(/\s+/g, ' ').trim().slice(0, 140)}` : '';
+    const msg =
+      (errObj?.message ? `${errObj.message}${codePart}` : '') ||
+      `Facebook ${phase} returned HTTP ${res.status}${snippet}.`;
     throw new Error(msg);
+  }
+  if (!isJson && rawText.trim()) {
+    throw new Error(
+      `Facebook ${phase} returned non-JSON response (HTTP ${res.status}): ${rawText.replace(/\s+/g, ' ').trim().slice(0, 140)}`,
+    );
   }
   return data;
 }
@@ -163,7 +196,8 @@ export async function diagnosePageToken(
     dbgUrl.searchParams.set('input_token', token);
     dbgUrl.searchParams.set('access_token', token);
     const dbgRes = await fetch(dbgUrl.toString(), { method: 'GET' });
-    const dbgJson = (await dbgRes.json().catch(() => ({}))) as {
+    const { data: dbgRaw } = await safeReadJson(dbgRes);
+    const dbgJson = dbgRaw as {
       data?: {
         type?: string;
         is_valid?: boolean;
@@ -186,7 +220,8 @@ export async function diagnosePageToken(
       const pUrl = new URL(`${GRAPH_BASE}/me/permissions`);
       pUrl.searchParams.set('access_token', token);
       const pRes = await fetch(pUrl.toString(), { method: 'GET' });
-      const pJson = (await pRes.json().catch(() => ({}))) as {
+      const { data: pRaw } = await safeReadJson(pRes);
+      const pJson = pRaw as {
         data?: Array<{ permission?: string; status?: string }>;
       };
       if (Array.isArray(pJson.data)) {
@@ -253,7 +288,7 @@ export async function publishReelToPage(
   });
   let startJson: Record<string, unknown>;
   try {
-    startJson = await parseGraphJson(startRes);
+    startJson = await parseGraphJson(startRes, 'Reels start phase');
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
     if (rawMsg.includes('#200') || rawMsg.toLowerCase().includes('permission')) {
@@ -279,7 +314,7 @@ export async function publishReelToPage(
     },
     body: new Uint8Array(mp4Buffer),
   });
-  await parseGraphJson(uploadRes);
+  await parseGraphJson(uploadRes, 'Reels upload phase');
 
   const finishParams = new URLSearchParams({
     upload_phase: 'finish',
@@ -293,9 +328,23 @@ export async function publishReelToPage(
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: finishParams.toString(),
   });
-  await parseGraphJson(finishRes);
+  const finishJson = await parseGraphJson(finishRes, 'Reels publish phase');
+  const fbSuccess = finishJson.success !== false;
+  if (!fbSuccess) {
+    throw new Error(
+      `Facebook did not confirm Reel publication for video_id ${videoId}: ${JSON.stringify(finishJson).slice(0, 160)}`,
+    );
+  }
 
-  return { videoId };
+  return {
+    videoId,
+    fbSuccess,
+    fbStatusMessage:
+      typeof finishJson.message === 'string' && finishJson.message.trim()
+        ? finishJson.message.trim()
+        : `Facebook Graph API confirmed PUBLISHED (video_id: ${videoId})`,
+    rawFinishResponse: finishJson,
+  };
 }
 
 /**
@@ -321,7 +370,7 @@ export async function fetchPageReelInsights(
   let rawList: Array<Record<string, unknown>> = [];
   const res = await fetch(reelsUrl.toString(), { method: 'GET' });
   if (res.ok) {
-    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const { data: json } = await safeReadJson(res);
     if (Array.isArray(json.data)) {
       rawList = json.data as Array<Record<string, unknown>>;
     }
@@ -335,7 +384,7 @@ export async function fetchPageReelInsights(
     vUrl.searchParams.set('limit', '15');
     vUrl.searchParams.set('access_token', token);
     const vRes = await fetch(vUrl.toString(), { method: 'GET' });
-    const vJson = await parseGraphJson(vRes);
+    const vJson = await parseGraphJson(vRes, 'videos listing');
     if (Array.isArray(vJson.data)) {
       rawList = vJson.data as Array<Record<string, unknown>>;
     }
@@ -368,7 +417,8 @@ export async function fetchPageReelInsights(
       insUrl.searchParams.set('access_token', token);
       const insRes = await fetch(insUrl.toString(), { method: 'GET' });
       if (insRes.ok) {
-        const insJson = (await insRes.json().catch(() => ({}))) as {
+        const { data: insRaw } = await safeReadJson(insRes);
+        const insJson = insRaw as {
           data?: Array<{ name?: string; values?: Array<{ value?: number }> }>;
         };
         for (const m of insJson.data || []) {

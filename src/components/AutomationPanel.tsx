@@ -25,11 +25,13 @@ import {
 import type {
   AutomationConfig,
   PublicAutomationState,
+  RunJobStatus,
 } from '../../server/automationTypes';
 import {
   ALL_MOTIVATIONAL_TOPICS,
   MOTIVATIONAL_CATEGORIES,
 } from '../../server/motivationalTopics';
+import { readErrorFromResponse, safeFetchJson } from '../utils/safeFetch';
 
 interface AutomationPanelProps {
   onStateChange?: (state: PublicAutomationState) => void;
@@ -62,6 +64,7 @@ export function AutomationPanel({
       hint: string;
     }>
   >([]);
+  const [lastJob, setLastJob] = useState<RunJobStatus | null>(null);
 
   const applyState = useCallback(
     (data: PublicAutomationState) => {
@@ -73,30 +76,46 @@ export function AutomationPanel({
 
   const loadState = useCallback(
     async (silent = false) => {
-      try {
-        const res = await fetch('/api/automation/state');
-        if (!res.ok) throw new Error('Failed to load growth dashboard.');
-        const data = (await res.json()) as PublicAutomationState;
-        applyState(data);
-      } catch (err) {
-        if (!silent) {
-          setBanner({
-            type: 'error',
-            text: err instanceof Error ? err.message : 'Unable to reach server.',
-          });
-        }
-      } finally {
-        if (!silent) setLoading(false);
+      const res = await safeFetchJson<PublicAutomationState>('/api/automation/state', undefined, 25_000);
+      if (res.ok && res.data) {
+        applyState(res.data);
+      } else if (!silent) {
+        setBanner({
+          type: 'error',
+          text: res.error || 'Unable to load growth dashboard.',
+        });
       }
+      if (!silent) setLoading(false);
     },
     [applyState],
   );
 
+  const fetchRunStatus = useCallback(async () => {
+    const res = await safeFetchJson<{
+      ok?: boolean;
+      isRunning?: boolean;
+      job?: RunJobStatus;
+      state?: PublicAutomationState;
+    }>('/api/automation/run-status', undefined, 20_000);
+    if (res.ok && res.data) {
+      if (res.data.state) applyState(res.data.state);
+      if (res.data.job && res.data.job.status !== 'idle') {
+        setLastJob(res.data.job);
+      }
+      return res.data;
+    }
+    return null;
+  }, [applyState]);
+
   useEffect(() => {
     loadState(false);
-    const interval = setInterval(() => loadState(true), 8000);
+    fetchRunStatus();
+    const interval = setInterval(() => {
+      loadState(true);
+      fetchRunStatus();
+    }, 8000);
     return () => clearInterval(interval);
-  }, [loadState, externalRefreshKey]);
+  }, [loadState, fetchRunStatus, externalRefreshKey]);
 
   useEffect(() => {
     return () => {
@@ -108,14 +127,15 @@ export function AutomationPanel({
     setBusyAction(actionName);
     setBanner(null);
     try {
-      const res = await fetch('/api/automation/config', {
+      const res = await safeFetchJson<PublicAutomationState>('/api/automation/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not save settings.');
-      applyState(data);
+      if (!res.ok || !res.data) {
+        throw new Error(res.error || 'Could not save settings.');
+      }
+      applyState(res.data);
     } catch (err) {
       setBanner({
         type: 'error',
@@ -134,18 +154,19 @@ export function AutomationPanel({
     setBusyAction('connect');
     setBanner(null);
     try {
-      const res = await fetch('/api/automation/connect-token', {
+      const res = await safeFetchJson<PublicAutomationState>('/api/automation/connect-token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ accessToken: userToken.trim() }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not connect Facebook pages.');
-      applyState(data);
+      if (!res.ok || !res.data) {
+        throw new Error(res.error || 'Could not connect Facebook pages.');
+      }
+      applyState(res.data);
       setUserToken('');
       setBanner({
         type: 'success',
-        text: `Connected ${data.pages.length} Facebook page(s). Tokens are encrypted on the server.`,
+        text: `Connected ${res.data.pages.length} Facebook page(s). Tokens are encrypted on the server.`,
       });
     } catch (err) {
       setBanner({
@@ -165,7 +186,7 @@ export function AutomationPanel({
     setBusyAction('connect');
     setBanner(null);
     try {
-      const res = await fetch('/api/automation/connect-page', {
+      const res = await safeFetchJson<PublicAutomationState>('/api/automation/connect-page', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -173,9 +194,10 @@ export function AutomationPanel({
           pageAccessToken: manualPageToken.trim(),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not verify Facebook page.');
-      applyState(data);
+      if (!res.ok || !res.data) {
+        throw new Error(res.error || 'Could not verify Facebook page.');
+      }
+      applyState(res.data);
       setManualPageId('');
       setManualPageToken('');
       setBanner({
@@ -193,34 +215,57 @@ export function AutomationPanel({
   };
 
   const handleTogglePage = async (pageId: string, enabled: boolean) => {
-    const res = await fetch(`/api/automation/pages/${encodeURIComponent(pageId)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled }),
-    });
-    const data = await res.json();
-    if (res.ok) applyState(data);
+    const res = await safeFetchJson<PublicAutomationState>(
+      `/api/automation/pages/${encodeURIComponent(pageId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      },
+    );
+    if (res.ok && res.data) {
+      applyState(res.data);
+    } else {
+      setBanner({ type: 'error', text: res.error || 'Could not update page status.' });
+    }
   };
 
   const handleDeletePage = async (pageId: string) => {
-    const res = await fetch(`/api/automation/pages/${encodeURIComponent(pageId)}`, {
-      method: 'DELETE',
-    });
-    const data = await res.json();
-    if (res.ok) applyState(data);
+    const res = await safeFetchJson<PublicAutomationState>(
+      `/api/automation/pages/${encodeURIComponent(pageId)}`,
+      { method: 'DELETE' },
+    );
+    if (res.ok && res.data) {
+      applyState(res.data);
+    } else {
+      setBanner({ type: 'error', text: res.error || 'Could not disconnect page.' });
+    }
   };
 
   const handleCheckPermissions = async () => {
     setBusyAction('perms');
     setBanner(null);
     try {
-      const res = await fetch('/api/automation/check-permissions', { method: 'POST' });
-      const data = await res.json();
-      if (data.state) applyState(data.state);
-      if (Array.isArray(data.diagnostics)) {
-        setPermResults(data.diagnostics);
-        const failing = data.diagnostics.filter((d: { canPostReels: boolean }) => !d.canPostReels);
-        if (failing.length === 0 && data.diagnostics.length > 0) {
+      const res = await safeFetchJson<{
+        diagnostics?: Array<{
+          pageId: string;
+          pageName: string;
+          tokenType: string;
+          canPostReels: boolean;
+          missingScopes: string[];
+          hint: string;
+        }>;
+        state?: PublicAutomationState;
+      }>('/api/automation/check-permissions', { method: 'POST' });
+
+      if (!res.ok || !res.data) {
+        throw new Error(res.error || 'Failed to check Facebook permissions.');
+      }
+      if (res.data.state) applyState(res.data.state);
+      if (Array.isArray(res.data.diagnostics)) {
+        setPermResults(res.data.diagnostics);
+        const failing = res.data.diagnostics.filter((d) => !d.canPostReels);
+        if (failing.length === 0 && res.data.diagnostics.length > 0) {
           setBanner({
             type: 'success',
             text: 'All connected pages have valid Page tokens and Reels publishing permissions!',
@@ -246,13 +291,16 @@ export function AutomationPanel({
     setBusyAction('insights');
     setBanner(null);
     try {
-      const res = await fetch('/api/automation/sync-insights', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not sync insights.');
-      applyState(data);
+      const res = await safeFetchJson<PublicAutomationState>('/api/automation/sync-insights', {
+        method: 'POST',
+      });
+      if (!res.ok || !res.data) {
+        throw new Error(res.error || 'Could not sync insights.');
+      }
+      applyState(res.data);
       setBanner({
         type: 'success',
-        text: `Synced ${data.trackedReels.length} reel(s) from your connected Facebook pages.`,
+        text: `Synced ${res.data.trackedReels.length} reel(s) from your connected Facebook pages.`,
       });
     } catch (err) {
       setBanner({
@@ -268,13 +316,16 @@ export function AutomationPanel({
     setBusyAction('strategy');
     setBanner(null);
     try {
-      const res = await fetch('/api/automation/ai-strategy', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Gemini could not build strategy.');
-      applyState(data);
+      const res = await safeFetchJson<PublicAutomationState>('/api/automation/ai-strategy', {
+        method: 'POST',
+      });
+      if (!res.ok || !res.data) {
+        throw new Error(res.error || 'Gemini could not build strategy.');
+      }
+      applyState(res.data);
       setBanner({
         type: 'success',
-        text: `Gemini AI decided next Reel topic: "${data.aiStrategy?.nextTopic}"`,
+        text: `Gemini AI decided next Reel topic: "${res.data.aiStrategy?.nextTopic}"`,
       });
     } catch (err) {
       setBanner({
@@ -290,23 +341,74 @@ export function AutomationPanel({
     setBusyAction('run-now');
     setBanner(null);
     try {
-      const res = await fetch('/api/automation/run-now', { method: 'POST' });
-      const data = await res.json();
-      if (data.state) applyState(data.state);
-      if (!res.ok) {
+      const startRes = await safeFetchJson<{
+        ok?: boolean;
+        accepted?: boolean;
+        jobId?: string;
+        message?: string;
+        job?: RunJobStatus;
+        state?: PublicAutomationState;
+        error?: string;
+      }>('/api/automation/run-now', { method: 'POST' }, 30_000);
+
+      if (startRes.data?.state) applyState(startRes.data.state);
+      if (startRes.data?.job) setLastJob(startRes.data.job);
+
+      if (!startRes.ok) {
         setBanner({
           type: 'error',
-          text: data.result?.error || data.error || 'Post failed. Check activity log below.',
+          text: startRes.error || 'Post Now failed to start. Check Activity Log below.',
         });
-      } else {
-        setBanner({
-          type: 'success',
-          text:
-            data.result?.reelsCount > 1 && state?.config.uniquePerPage
-              ? `Posted ${data.result.reelsCount} unique, Facebook-safe reels (one separate video per page).`
-              : `Reel live on ${data.result?.reelsCount} page(s): "${data.result?.title}"`,
-        });
+        return;
       }
+
+      // Poll live backend status until Facebook returns actual per-page publishing results
+      let attempts = 0;
+      const maxAttempts = 300; // up to ~10 minutes safely without HTTP timeout
+      while (attempts < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 2000));
+        attempts += 1;
+        const pollData = await fetchRunStatus();
+        if (!pollData?.job) continue;
+
+        const job = pollData.job;
+        if (job.status === 'running' || pollData.isRunning) {
+          continue;
+        }
+
+        const posted = job.pageResults.filter((r) => r.status === 'posted');
+        const failed = job.pageResults.filter((r) => r.status === 'failed');
+
+        if (job.status === 'completed' && posted.length > 0) {
+          const ids = posted
+            .map((r) => `${r.pageName} (FB ID: ${r.reelId || 'n/a'})`)
+            .join(', ');
+          setBanner({
+            type: 'success',
+            text: `Facebook confirmed ${posted.length} published Reel(s): ${ids}`,
+          });
+        } else if (job.status === 'partial') {
+          setBanner({
+            type: 'error',
+            text: `Partial publish — ${posted.length} succeeded, ${failed.length} failed. See actual Facebook API results below.`,
+          });
+        } else {
+          const errSummary =
+            failed.length > 0
+              ? failed.map((r) => `${r.pageName}: ${r.error}`).join(' | ')
+              : job.error || 'Publishing failed. Check Activity Log below.';
+          setBanner({
+            type: 'error',
+            text: `Facebook publish failed — ${errSummary}`,
+          });
+        }
+        return;
+      }
+
+      setBanner({
+        type: 'error',
+        text: 'Still processing in background. Check the Activity Log and Latest Publish Result below.',
+      });
     } catch (err) {
       setBanner({
         type: 'error',
@@ -327,10 +429,13 @@ export function AutomationPanel({
     try {
       const res = await fetch('/api/automation/preview-mp4', { method: 'POST' });
       if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || 'Preview render failed.');
+        const msg = await readErrorFromResponse(res, 'Preview render failed');
+        throw new Error(msg);
       }
       const blob = await res.blob();
+      if (blob.size === 0) {
+        throw new Error('Server returned an empty preview video.');
+      }
       setPreviewUrl(URL.createObjectURL(blob));
     } catch (err) {
       setBanner({
@@ -345,18 +450,29 @@ export function AutomationPanel({
   const handleRegenerateSchedule = async () => {
     setBusyAction('schedule');
     try {
-      const res = await fetch('/api/automation/regenerate-schedule', { method: 'POST' });
-      const data = await res.json();
-      if (res.ok) applyState(data);
+      const res = await safeFetchJson<PublicAutomationState>(
+        '/api/automation/regenerate-schedule',
+        { method: 'POST' },
+      );
+      if (res.ok && res.data) {
+        applyState(res.data);
+      } else {
+        setBanner({ type: 'error', text: res.error || 'Could not regenerate schedule.' });
+      }
     } finally {
       setBusyAction(null);
     }
   };
 
   const handleClearLogs = async () => {
-    const res = await fetch('/api/automation/logs', { method: 'DELETE' });
-    const data = await res.json();
-    if (res.ok) applyState(data);
+    const res = await safeFetchJson<PublicAutomationState>('/api/automation/logs', {
+      method: 'DELETE',
+    });
+    if (res.ok && res.data) {
+      applyState(res.data);
+    } else {
+      setBanner({ type: 'error', text: res.error || 'Could not clear logs.' });
+    }
   };
 
   const handleAddTopic = () => {
@@ -497,6 +613,60 @@ export function AutomationPanel({
             <X className="w-4 h-4" />
           </button>
         </div>
+      )}
+
+      {/* Real Facebook API Publish Result Panel */}
+      {lastJob && lastJob.status !== 'idle' && (
+        <section className="rounded-xl border border-zinc-800 bg-[#111114] p-4 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-zinc-800/70">
+            <div className="flex items-center gap-2">
+              {lastJob.status === 'running' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+              ) : lastJob.status === 'completed' ? (
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <AlertCircle className="w-3.5 h-3.5 text-red-400" />
+              )}
+              <span className="font-semibold text-zinc-100">
+                Latest Post Now Result ({lastJob.status})
+              </span>
+            </div>
+            <span className="text-[11px] text-zinc-400">{lastJob.detail}</span>
+          </div>
+
+          {lastJob.error && lastJob.pageResults.length === 0 && (
+            <p className="text-red-300 break-words">{lastJob.error}</p>
+          )}
+
+          {lastJob.pageResults.length > 0 && (
+            <ul className="divide-y divide-zinc-800/60">
+              {lastJob.pageResults.map((pr) => (
+                <li
+                  key={`${lastJob.jobId}-${pr.pageId}`}
+                  className="py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1"
+                >
+                  <div className="min-w-0">
+                    <span className="font-medium text-zinc-100">{pr.pageName}</span>
+                    {pr.topicUsed && (
+                      <span className="text-zinc-500 ml-2 truncate">
+                        · {pr.topicUsed}
+                      </span>
+                    )}
+                  </div>
+                  {pr.status === 'posted' ? (
+                    <span className="text-emerald-400 font-mono-tabular shrink-0">
+                      Posted · FB ID: {pr.reelId}
+                    </span>
+                  ) : (
+                    <span className="text-red-400 break-words sm:text-right max-w-md">
+                      {pr.error || 'Facebook API rejected upload.'}
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
       )}
 
       {/* Key Metrics Strip */}
